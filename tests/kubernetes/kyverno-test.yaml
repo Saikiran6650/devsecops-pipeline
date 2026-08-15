@@ -1,0 +1,92 @@
+# Kyverno CLI test definition.
+#
+# A policy that matches nothing looks identical to a policy everything satisfies: both
+# produce zero violations. These fixtures assert both directions — a compliant pod passes,
+# a non-compliant pod fails — so a policy that has quietly stopped matching is visible.
+#
+# Run: kyverno test tests/kubernetes/
+
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: pod-security-and-supply-chain
+policies:
+  - ../../policy/kubernetes/pod-security.yaml
+  - ../../policy/kubernetes/supply-chain.yaml
+resources:
+  - resources/compliant-deployment.yaml
+  - resources/noncompliant-deployment.yaml
+results:
+  # --- the compliant workload should satisfy every policy -------------------
+  - policy: require-non-root
+    rule: check-run-as-non-root
+    resources: [compliant]
+    kind: Pod
+    result: pass
+  - policy: disallow-privilege-escalation
+    rule: check-allow-privilege-escalation
+    resources: [compliant]
+    kind: Pod
+    result: pass
+  - policy: require-resource-limits
+    rule: check-requests-and-memory-limit
+    resources: [compliant]
+    kind: Pod
+    result: pass
+  - policy: require-read-only-root-filesystem
+    rule: check-read-only-root
+    resources: [compliant]
+    kind: Pod
+    result: pass
+  - policy: drop-all-capabilities
+    rule: check-capabilities-dropped
+    resources: [compliant]
+    kind: Pod
+    result: pass
+  - policy: disallow-mutable-image-tags
+    rule: disallow-latest-and-untagged
+    resources: [compliant]
+    kind: Pod
+    result: pass
+  - policy: disallow-default-service-account
+    rule: require-explicit-service-account
+    resources: [compliant]
+    kind: Pod
+    result: pass
+
+  # --- the non-compliant workload should fail each one ----------------------
+  - policy: require-non-root
+    rule: check-run-as-non-root
+    resources: [noncompliant]
+    kind: Pod
+    result: fail
+  - policy: disallow-privilege-escalation
+    rule: check-allow-privilege-escalation
+    resources: [noncompliant]
+    kind: Pod
+    result: fail
+  - policy: require-resource-limits
+    rule: check-requests-and-memory-limit
+    resources: [noncompliant]
+    kind: Pod
+    result: fail
+  - policy: require-read-only-root-filesystem
+    rule: check-read-only-root
+    resources: [noncompliant]
+    kind: Pod
+    result: fail
+  - policy: drop-all-capabilities
+    rule: check-capabilities-dropped
+    resources: [noncompliant]
+    kind: Pod
+    result: fail
+  - policy: disallow-mutable-image-tags
+    rule: disallow-latest-and-untagged
+    resources: [noncompliant]
+    kind: Pod
+    result: fail
+  - policy: disallow-default-service-account
+    rule: require-explicit-service-account
+    resources: [noncompliant]
+    kind: Pod
+    result: fail

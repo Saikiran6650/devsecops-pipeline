@@ -1,0 +1,11 @@
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+build/
+*.sarif
+plan.json
+policy-input.json
+exceptions.json

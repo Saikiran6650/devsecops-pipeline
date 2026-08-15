@@ -1,0 +1,102 @@
+# A workload that satisfies every policy in this repository.
+#
+# This doubles as the reference manifest for kubernetes-production-workloads: it is exactly
+# the shape `sample-service` expects, and it is verified by CI rather than by hope.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: compliant
+  namespace: default
+  labels:
+    app.kubernetes.io/name: sample-service
+    app.kubernetes.io/version: "1.4.2"
+    app.kubernetes.io/managed-by: argocd
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sample-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sample-service
+        app.kubernetes.io/version: "1.4.2"
+        app.kubernetes.io/managed-by: argocd
+    spec:
+      # Not the default service account: every workload needs its own identity, or IRSA
+      # cannot grant different AWS permissions to different workloads.
+      serviceAccountName: sample-service
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: sample-service
+          # Immutable git-sha tag, from an allowed registry.
+          image: ghcr.io/saikiran6650/sample-service:a1b2c3d
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              # No CPU limit, deliberately. Throttling produces tail latency that is very
+              # hard to diagnose; memory is the incompressible resource that needs a ceiling.
+              memory: 256Mi
+
+          # Liveness and readiness point at DIFFERENT endpoints. Liveness checks nothing
+          # external, so a dependency outage removes pods from service rather than
+          # restarting all of them.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+
+          startupProbe:
+            httpGet:
+              path: /startupz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+      # Must exceed the application's shutdown drain, or the pod is SIGKILLed mid-drain
+      # and in-flight requests are cut off.
+      terminationGracePeriodSeconds: 40

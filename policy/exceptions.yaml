@@ -1,0 +1,36 @@
+# Policy exception register.
+#
+# Every entry is a control this organisation has decided not to enforce, for a named
+# resource, until a named date, on the authority of a named person.
+#
+# Rules, enforced by scripts/check_exceptions.py and by CI:
+#
+#   - maximum 90 days. Longer than that is not an exception, it is a decision to accept
+#     the risk permanently — which should be a change to the policy, argued on its merits,
+#     not a waiver buried in a file.
+#   - justification must be real prose, at least 30 characters, explaining why the control
+#     cannot be satisfied AND what compensates for it.
+#   - approved_by must differ from owner. Self-approval makes the field decorative.
+#   - once expired, the entry stops suppressing the finding as well as failing the build,
+#     so an ignored red build does not quietly keep the exemption alive.
+#
+# To add one: open a pull request. The diff is the audit trail.
+
+exceptions: []
+# Example of the required shape. Uncomment, adjust and date it to use.
+#
+#  - id: EXC-001
+#    rule: SG-001
+#    # Glob against the Terraform address. Scope it as narrowly as the situation allows —
+#    # "module.legacy.*" is defensible, "*" is not.
+#    resource: "module.legacy_vendor_appliance.aws_vpc_security_group_ingress_rule.mgmt"
+#    justification: >-
+#      The vendor appliance exposes its management interface on 3389 and does not support
+#      Session Manager or an agent. Access is restricted to the corporate egress range at
+#      the network ACL, and the appliance is scheduled for replacement in Q4. Compensating
+#      control: CloudTrail alarm on any change to the appliance security group.
+#    owner: "@saikiran"
+#    approved_by: "@platform-lead"
+#    created: 2026-08-01
+#    expires: 2026-10-01
+#    ticket: "PLAT-1423"

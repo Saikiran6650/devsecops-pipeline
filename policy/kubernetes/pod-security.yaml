@@ -1,0 +1,293 @@
+# Kyverno admission policies for workload security.
+#
+# These enforce at admission what CI can only recommend. A pipeline gate stops a bad manifest
+# from being merged; an admission policy stops one from running regardless of how it arrived —
+# a `kubectl apply` during an incident, a Helm chart pulled straight from a public registry,
+# an operator creating pods on your behalf.
+#
+# Every policy ships in `Audit` mode with a comment naming what to check before switching to
+# `Enforce`. Turning on enforcement across an existing cluster without looking first breaks
+# something at the worst possible moment and burns the credibility of the whole exercise.
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-non-root
+  annotations:
+    policies.kyverno.io/title: Run as non-root
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      A container running as root that escapes its namespace is root on the node. Running as
+      an unprivileged user turns a container escape from a node compromise into a much
+      smaller problem. This is the single highest-value pod security control.
+spec:
+  # Audit first. Before switching to Enforce, run:
+  #   kubectl get policyreport -A -o wide | grep require-non-root
+  # and confirm the only failures are workloads you intend to fix.
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-run-as-non-root
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          # System namespaces contain components that legitimately need root — CNI agents,
+          # CSI drivers, node exporters. Excluding them is honest; pretending the policy
+          # applies everywhere and then granting twenty exceptions is not.
+          - resources:
+              namespaces: [kube-system, kyverno, kube-node-lease, kube-public]
+      validate:
+        message: >-
+          Containers must run as a non-root user. Set securityContext.runAsNonRoot=true and
+          securityContext.runAsUser to a UID above 10000 at the pod or container level.
+        pattern:
+          spec:
+            =(securityContext):
+              =(runAsNonRoot): true
+            containers:
+              - =(securityContext):
+                  =(runAsNonRoot): true
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privilege-escalation
+  annotations:
+    policies.kyverno.io/title: Disallow privilege escalation
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      allowPrivilegeEscalation controls whether a process can gain more privileges than its
+      parent, via setuid binaries or file capabilities. Without it, running as a non-root
+      user is a weaker guarantee than it appears.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-allow-privilege-escalation
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          securityContext.allowPrivilegeEscalation must be false on every container.
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: false
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resource-limits
+  annotations:
+    policies.kyverno.io/title: Require resource requests and limits
+    policies.kyverno.io/category: Reliability
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      A pod without requests is invisible to the scheduler, which will happily pack it onto
+      a node that cannot support it. A pod without a memory limit can consume the node and
+      take every other workload on it down. Note that a CPU limit is deliberately NOT
+      required — CPU throttling produces tail latency that is very hard to diagnose, and
+      memory is the incompressible resource that actually needs a ceiling.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-requests-and-memory-limit
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          Every container needs resources.requests.cpu, resources.requests.memory and
+          resources.limits.memory. A CPU limit is optional by design.
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    cpu: "?*"
+                    memory: "?*"
+                  limits:
+                    memory: "?*"
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-probes
+  annotations:
+    policies.kyverno.io/title: Require liveness and readiness probes
+    policies.kyverno.io/category: Reliability
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Without a readiness probe, Kubernetes routes traffic to a pod the moment the container
+      starts — before the application can serve it — so every rolling update drops requests.
+      Without a liveness probe, a wedged process stays in the Service endpoints forever.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-probes-present
+      match:
+        any:
+          - resources:
+              kinds: [Deployment, StatefulSet]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          Containers must define both livenessProbe and readinessProbe. They should point at
+          DIFFERENT endpoints: liveness must not check dependencies, or a dependency outage
+          restarts every replica instead of just removing them from service.
+        pattern:
+          spec:
+            template:
+              spec:
+                containers:
+                  - livenessProbe:
+                      "?*": "?*"
+                    readinessProbe:
+                      "?*": "?*"
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-mutable-image-tags
+  annotations:
+    policies.kyverno.io/title: Disallow mutable image tags
+    policies.kyverno.io/category: Supply Chain
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      An image referenced by :latest or by a branch name makes the running revision
+      unknowable from the manifest. Two pods created from the same Deployment minutes apart
+      can be running different code, and a rollback becomes a guess. Deploy by digest, or at
+      minimum by an immutable git-sha tag.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: disallow-latest-and-untagged
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          Image must not use the :latest tag and must be explicitly tagged. Prefer a digest.
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"
+
+    - name: require-explicit-tag
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: "Image must carry an explicit tag or digest; an untagged image resolves to :latest."
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-read-only-root-filesystem
+  annotations:
+    policies.kyverno.io/title: Require a read-only root filesystem
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      A process that cannot write to its own filesystem cannot be persistently backdoored by
+      an exploit that only achieves file write. Workloads needing scratch space should mount
+      an emptyDir at /tmp rather than making the root filesystem writable.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-read-only-root
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          securityContext.readOnlyRootFilesystem must be true. Mount an emptyDir at /tmp if
+          the workload needs scratch space.
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: true
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: drop-all-capabilities
+  annotations:
+    policies.kyverno.io/title: Drop all Linux capabilities
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      The default capability set includes CAP_NET_RAW, which permits packet spoofing and ARP
+      poisoning from inside a compromised container. Almost no application needs any
+      capability at all.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-capabilities-dropped
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: "securityContext.capabilities.drop must include ALL."
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  capabilities:
+                    drop: ["ALL"]

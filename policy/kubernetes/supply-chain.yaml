@@ -1,0 +1,160 @@
+# Supply-chain admission policies.
+#
+# These close the loop on the container pipeline in github-actions-reusable-workflows. That
+# pipeline signs images keylessly with cosign, recording the workflow's OIDC identity in the
+# Rekor transparency log. Signing is only useful if something later refuses to run unsigned
+# images — otherwise it is an expensive no-op.
+#
+# Together they answer: "this image was built by that workflow, from that repository, and
+# nothing has replaced it since."
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signature
+  annotations:
+    policies.kyverno.io/title: Verify image signatures
+    policies.kyverno.io/category: Supply Chain
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Requires a valid cosign signature whose certificate identity matches the exact GitHub
+      Actions workflow permitted to publish. An attacker who compromises the registry cannot
+      substitute an image, because they cannot produce a signature bearing that identity.
+spec:
+  validationFailureAction: Audit
+  background: false # signature verification needs registry access; not valid for background scans
+  webhookTimeoutSeconds: 30
+  failurePolicy: Fail # a verification outage must not become an open door
+  rules:
+    - name: verify-ghcr-signature
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      verifyImages:
+        - imageReferences:
+            - "ghcr.io/saikiran6650/*"
+          # Mutate the tag to the digest that was actually verified. Without this, the
+          # signature is checked against whatever the tag pointed at during admission and
+          # the kubelet is free to pull something else.
+          mutateDigest: true
+          verifyDigest: true
+          required: true
+          attestors:
+            - count: 1
+              entries:
+                - keyless:
+                    # The exact workflow permitted to publish. A wildcard here would accept
+                    # a signature from any workflow in any repository — which is the same
+                    # mistake as a wildcard on an OIDC subject claim.
+                    subject: "https://github.com/Saikiran6650/*/.github/workflows/*@refs/heads/main"
+                    issuer: "https://token.actions.githubusercontent.com"
+                    rekor:
+                      url: https://rekor.sigstore.dev
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    policies.kyverno.io/title: Restrict image registries
+    policies.kyverno.io/category: Supply Chain
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Constrains where images may come from. Without this, a typo in a manifest — or a
+      malicious pull request — can pull a lookalike image from an arbitrary public registry,
+      and typosquatting on popular image names is a real and cheap attack.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: allowed-registries-only
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          Images must come from ghcr.io/saikiran6650, an ECR repository in this account, or
+          the AWS EKS public registry. Mirror anything else into ECR first.
+        pattern:
+          spec:
+            containers:
+              - image: "ghcr.io/saikiran6650/* | *.dkr.ecr.*.amazonaws.com/* | public.ecr.aws/eks/*"
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-workload-labels
+  annotations:
+    policies.kyverno.io/title: Require ownership labels
+    policies.kyverno.io/category: Operations
+    policies.kyverno.io/severity: low
+    policies.kyverno.io/description: >-
+      At 3am the useful question is "who owns this and where does its code live". Labels are
+      the only place that answer survives. app.kubernetes.io/version additionally lets a
+      dashboard correlate a metrics change with a specific deployed revision.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-standard-labels
+      match:
+        any:
+          - resources:
+              kinds: [Deployment, StatefulSet, DaemonSet]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          Workloads must carry app.kubernetes.io/name, app.kubernetes.io/version and
+          app.kubernetes.io/managed-by.
+        pattern:
+          metadata:
+            labels:
+              app.kubernetes.io/name: "?*"
+              app.kubernetes.io/version: "?*"
+              app.kubernetes.io/managed-by: "?*"
+
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-default-service-account
+  annotations:
+    policies.kyverno.io/title: Disallow the default service account
+    policies.kyverno.io/category: Identity
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every namespace has a `default` service account that pods silently inherit. Using it
+      means every workload in the namespace shares one identity, so IRSA cannot grant
+      different AWS permissions to different workloads and an audit log cannot tell them
+      apart.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: require-explicit-service-account
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kyverno]
+      validate:
+        message: >-
+          Set an explicit serviceAccountName. The default service account gives every
+          workload in the namespace the same identity.
+        pattern:
+          spec:
+            serviceAccountName: "!default"

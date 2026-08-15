@@ -1,0 +1,133 @@
+name: CI
+
+# This repository gates other repositories, so its own gates have to be at least as good.
+#
+# Note the exception check runs on a SCHEDULE as well as on pull requests. An exception
+# expires on a date, not on a commit — without the schedule, a waiver could lapse and nobody
+# would find out until the next unrelated change.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  schedule:
+    - cron: "0 8 * * 1" # Monday mornings: catch expiring exceptions at the start of the week
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rego:
+    name: Policy unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+
+      # Policies are code. A policy with no tests silently stops matching after a provider
+      # schema change and nobody notices until an incident.
+      - name: opa test
+        run: opa test policy tests --verbose
+
+      # Catches unused variables, shadowed names and unsafe constructs that `opa test` will
+      # not, because a policy can be wrong without being broken.
+      - name: opa check --strict
+        run: opa check --strict policy
+
+      - name: opa fmt
+        run: opa fmt --list --fail policy tests
+
+  exceptions:
+    name: Exception register
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml
+
+      - name: Validate the register and enforce expiry
+        run: python3 scripts/check_exceptions.py policy/exceptions.yaml
+
+      - name: Test the validator
+        run: python3 -m unittest discover -s tests -t . -v
+
+  kyverno:
+    name: Admission policies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Kyverno CLI
+        uses: kyverno/action-install-cli@v0.2.0
+
+      # Validates policy syntax against the Kyverno schema. A malformed ClusterPolicy is
+      # accepted by the API server and then silently fails to match anything, which is the
+      # worst possible failure mode for a security control.
+      - name: Validate policy syntax
+        run: kyverno validate policy/kubernetes/ --detailed-results
+
+      # Applies each policy to fixture manifests that should pass and should fail. Without
+      # this, a policy that matches nothing looks identical to a policy that everything
+      # satisfies.
+      - name: Test policies against fixtures
+        run: kyverno test tests/kubernetes/
+
+  yaml:
+    name: YAML and shell
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse every YAML document
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, sys, yaml
+
+          failures = []
+          for path in sorted(glob.glob('policy/**/*.yaml', recursive=True)
+                             + glob.glob('.github/workflows/*.yml')
+                             + glob.glob('tests/**/*.yaml', recursive=True)):
+              try:
+                  # safe_load_all: the Kyverno files hold multiple documents.
+                  list(yaml.safe_load_all(open(path)))
+                  print(f"ok   {path}")
+              except yaml.YAMLError as exc:
+                  failures.append(f"{path}: {exc}")
+
+          if failures:
+              print("\n".join(failures), file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - uses: raven-actions/actionlint@v2
+        with:
+          shellcheck: true
+          fail-on-error: true
+
+  self-scan:
+    name: Scan this repository
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/security-scan.yml@v1
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      run_trivy_config: false # no infrastructure code here
+      frameworks: kubernetes,github_actions

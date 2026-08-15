@@ -1,0 +1,42 @@
+# A workload that violates every policy in this repository.
+#
+# This is not a strawman. Every fault below appears in real manifests, usually because a
+# quickstart was copied and the security context was never added.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: noncompliant
+  namespace: default
+  # Missing: app.kubernetes.io/name, version and managed-by. At 3am nobody can tell what
+  # this is or who owns it.
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bad
+  template:
+    metadata:
+      labels:
+        app: bad
+    spec:
+      # Missing serviceAccountName, so it inherits `default` and shares an identity with
+      # every other workload in the namespace.
+
+      containers:
+        - name: app
+          # Mutable tag: the running revision is unknowable from the manifest, and two pods
+          # created minutes apart can be running different code.
+          image: nginx:latest
+
+          # No securityContext at all, so: runs as root, privilege escalation permitted,
+          # writable root filesystem, and the full default capability set including
+          # CAP_NET_RAW.
+
+          # No resource requests, so the scheduler cannot place it sensibly, and no memory
+          # limit, so it can take the node down.
+
+          # No probes, so traffic is routed the instant the container starts and a wedged
+          # process stays in the Service endpoints forever.
+          ports:
+            - containerPort: 80
